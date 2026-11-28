@@ -1,170 +1,155 @@
-"""Plant expansion capital allocation optimizer.
+"""Streamlit interface for the plant expansion capital allocation optimizer.
 
-Decides how many expansion units to buy in each department so that plant
-throughput (limited by the slowest department) is maximized within a budget.
-
-Model (integer program):
-    x_i  integer >= 0   expansion units bought in department i
-    z    integer >= 0   plant throughput, units/day
-    maximize z
-    s.t. z <= base_i + gain_i * x_i        for every department i (bottleneck)
-         sum(cost_i * x_i) <= capital      (budget)
-
-A second solve fixes z at its optimum and minimizes spend, so money is not
-spent on units that do not raise throughput.
+All optimization logic lives in Department_Optimization_Core.py. This file only
+gathers inputs and displays results.
 """
 
-from dataclasses import dataclass, field
 import math
 
-import pulp
+import pandas as pd
+import streamlit as st
+
+from Department_Optimization_Core import (
+    Department,
+    optimize_expansion,
+    results_to_rows,
+)
+
+DEFAULT_CAPITAL = 1_000_000.0
+
+COL_NAME = "Department"
+COL_BASE = "Base flow (units/day)"
+COL_LABEL = "Expansion unit"
+COL_COST = "Cost per unit ($)"
+COL_GAIN = "Flow increase per unit (units/day)"
+REQUIRED_COLUMNS = [COL_NAME, COL_BASE, COL_LABEL, COL_COST, COL_GAIN]
+
+DEFAULT_DEPARTMENTS = pd.DataFrame(
+    [
+        ["Cutting", 120, "new machine", 50_000.0, 20],
+        ["Assembly", 100, "new workstation", 30_000.0, 15],
+        ["Painting", 140, "new booth", 40_000.0, 25],
+    ],
+    columns=REQUIRED_COLUMNS,
+)
 
 
-@dataclass
-class Department:
-    name: str
-    base_flow: float      # units/day before expansion
-    unit_label: str       # what one expansion unit means (display only)
-    cost_per_unit: float  # $ per expansion unit
-    gain_per_unit: float  # units/day added per expansion unit
+def _num(value):
+    """Convert a table cell to float; blanks/invalid become NaN (caught by the solver's validation)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
 
 
-@dataclass
-class DepartmentResult:
-    name: str
-    unit_label: str
-    units_bought: int
-    spend: float
-    base_flow: float
-    new_flow: float
-    is_bottleneck: bool   # True if this department limits the final throughput
-
-
-@dataclass
-class OptimizationResult:
-    status: str
-    throughput_before: float = 0.0
-    throughput_after: float = 0.0
-    total_spent: float = 0.0
-    unspent_capital: float = 0.0
-    departments: list = field(default_factory=list)  # list[DepartmentResult]
-
-
-def _is_whole(value):
-    return float(value).is_integer()
-
-
-def validate_inputs(capital, departments):
-    """Return a list of human-readable error strings (empty if inputs are OK)."""
-    errors = []
-    if capital is None or not math.isfinite(capital) or capital < 0:
-        errors.append("Total investment capital must be a number >= 0.")
-    if not departments:
-        errors.append("At least one department is required.")
-
-    seen = set()
-    for i, d in enumerate(departments, start=1):
-        label = d.name.strip() or f"Department #{i}"
-        if not d.name.strip():
-            errors.append(f"Department #{i}: name cannot be empty.")
-        elif d.name.strip().lower() in seen:
-            errors.append(f"Department name '{d.name}' is used more than once.")
-        seen.add(d.name.strip().lower())
-
-        for attr, text in (("base_flow", "base flow rate"),
-                           ("cost_per_unit", "cost per unit"),
-                           ("gain_per_unit", "flow increase per unit")):
-            v = getattr(d, attr)
-            if v is None or not math.isfinite(v):
-                errors.append(f"{label}: {text} must be a number.")
-        if errors and any(label in e and "must be a number." in e for e in errors):
-            continue
-        if d.base_flow < 0:
-            errors.append(f"{label}: base flow rate must be >= 0.")
-        if d.cost_per_unit <= 0:
-            errors.append(f"{label}: cost per unit must be > 0.")
-        if d.gain_per_unit <= 0:
-            errors.append(f"{label}: flow increase per unit must be > 0.")
-        if not _is_whole(d.base_flow):
-            errors.append(f"{label}: base flow rate must be a whole number "
-                          "(throughput is measured in whole units/day).")
-        if not _is_whole(d.gain_per_unit):
-            errors.append(f"{label}: flow increase per unit must be a whole number "
-                          "(throughput is measured in whole units/day).")
-    return errors
-
-
-def optimize_expansion(capital, departments):
-    """Solve the allocation problem. Raises ValueError on invalid inputs."""
-    errors = validate_inputs(capital, departments)
-    if errors:
-        raise ValueError("\n".join(errors))
-
-    n = len(departments)
-    before = min(d.base_flow for d in departments)
-
-    def build(fix_z=None):
-        prob = pulp.LpProblem("plant_expansion", pulp.LpMinimize if fix_z is not None
-                              else pulp.LpMaximize)
-        x = [pulp.LpVariable(f"x_{i}", lowBound=0, cat="Integer") for i in range(n)]
-        z = pulp.LpVariable("z", lowBound=0, cat="Integer")
-        spend = pulp.lpSum(departments[i].cost_per_unit * x[i] for i in range(n))
-        prob += spend if fix_z is not None else z
-        for i, d in enumerate(departments):
-            prob += z <= d.base_flow + d.gain_per_unit * x[i], f"bottleneck_{i}"
-        prob += spend <= capital, "budget"
-        if fix_z is not None:
-            prob += z == fix_z, "fix_throughput"
-        return prob, x, z
-
-    # Pass 1: maximize throughput.
-    prob, x, z = build()
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
-    status = pulp.LpStatus[prob.status]
-    if status != "Optimal":
-        return OptimizationResult(status=status, throughput_before=before)
-
-    z_star = round(pulp.value(z))
-
-    # Pass 2: same throughput, minimum spend.
-    prob2, x2, _ = build(fix_z=z_star)
-    prob2.solve(pulp.PULP_CBC_CMD(msg=False))
-    if pulp.LpStatus[prob2.status] == "Optimal":
-        x = x2
-
-    units = [int(round(pulp.value(v))) for v in x]
-    results = []
-    total_spent = 0.0
-    for d, u in zip(departments, units):
-        new_flow = d.base_flow + d.gain_per_unit * u
-        spend = d.cost_per_unit * u
-        total_spent += spend
-        results.append(DepartmentResult(
-            name=d.name, unit_label=d.unit_label, units_bought=u, spend=spend,
-            base_flow=d.base_flow, new_flow=new_flow,
-            is_bottleneck=(new_flow == min(
-                dd.base_flow + dd.gain_per_unit * uu
-                for dd, uu in zip(departments, units))),
+def frame_to_departments(frame):
+    """Turn the editable table into Department objects for the shared solver."""
+    missing = [c for c in REQUIRED_COLUMNS if c not in frame.columns]
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(missing))
+    departments = []
+    for _, row in frame.iterrows():
+        name = row[COL_NAME]
+        label = row[COL_LABEL]
+        departments.append(Department(
+            name="" if pd.isna(name) else str(name),
+            base_flow=_num(row[COL_BASE]),
+            unit_label="" if pd.isna(label) else str(label),
+            cost_per_unit=_num(row[COL_COST]),
+            gain_per_unit=_num(row[COL_GAIN]),
         ))
+    return departments
 
-    return OptimizationResult(
-        status=status,
-        throughput_before=before,
-        throughput_after=min(r.new_flow for r in results),
-        total_spent=total_spent,
-        unspent_capital=capital - total_spent,
-        departments=results,
+
+def read_upload(uploaded):
+    if uploaded.name.lower().endswith(".csv"):
+        return pd.read_csv(uploaded)
+    return pd.read_excel(uploaded, engine="openpyxl")
+
+
+st.set_page_config(page_title="Plant Expansion Optimizer", layout="wide")
+st.title("Plant Expansion Capital Allocation")
+st.write(
+    "Choose how many expansion units to buy in each department to maximize "
+    "plant throughput (set by the slowest department) within the capital budget."
+)
+
+# ---- Sidebar: template download and optional upload ----
+with st.sidebar:
+    st.header("Department data")
+    st.download_button(
+        "Download sample CSV",
+        data=DEFAULT_DEPARTMENTS.to_csv(index=False),
+        file_name="departments_sample.csv",
+        mime="text/csv",
+    )
+    uploaded = st.file_uploader(
+        "Upload departments (CSV or Excel)", type=["csv", "xlsx"],
+        help="Required columns: " + ", ".join(REQUIRED_COLUMNS),
     )
 
+if uploaded is not None:
+    try:
+        source = read_upload(uploaded)
+        absent = [c for c in REQUIRED_COLUMNS if c not in source.columns]
+        if absent:
+            st.error("Uploaded file is missing required columns: " + ", ".join(absent))
+            st.stop()
+        source = source[REQUIRED_COLUMNS]
+    except Exception as exc:  # unreadable or corrupt file
+        st.error(f"Could not read the uploaded file: {exc}")
+        st.stop()
+else:
+    source = DEFAULT_DEPARTMENTS
 
-def results_to_rows(result):
-    """List of dicts suitable for st.dataframe / pandas.DataFrame."""
-    return [{
-        "Department": r.name,
-        "Expansion unit": r.unit_label,
-        "Units to buy": r.units_bought,
-        "Spend ($)": r.spend,
-        "Base flow (units/day)": r.base_flow,
-        "New flow (units/day)": r.new_flow,
-        "Bottleneck": r.is_bottleneck,
-    } for r in result.departments]
+# ---- Inputs ----
+with st.form("expansion_parameters"):
+    capital = st.number_input(
+        "Total investment capital ($)", min_value=0.0, value=DEFAULT_CAPITAL, step=10_000.0,
+    )
+    st.subheader("Departments")
+    edited = st.data_editor(
+        source,
+        num_rows="dynamic",
+        hide_index=True,
+        width="stretch",
+        key=f"departments_{uploaded.file_id if uploaded is not None else 'default'}",
+        column_config={
+            COL_BASE: st.column_config.NumberColumn(min_value=0, step=1),
+            COL_COST: st.column_config.NumberColumn(min_value=0.0),
+            COL_GAIN: st.column_config.NumberColumn(min_value=0, step=1),
+        },
+    )
+    submitted = st.form_submit_button("Run optimization")
+
+# ---- Solve and display ----
+if submitted:
+    try:
+        result = optimize_expansion(capital, frame_to_departments(edited))
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    except Exception as exc:  # solver failure
+        st.error(f"Solver error: {exc}")
+        st.stop()
+
+    if result.status != "Optimal":
+        st.warning(f"No proven optimal solution (solver status: {result.status}).")
+        st.stop()
+
+    st.success("Solver status: Optimal")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Throughput before (units/day)", f"{result.throughput_before:,.0f}")
+    c2.metric("Throughput after (units/day)", f"{result.throughput_after:,.0f}")
+    c3.metric("Capital spent ($)", f"{result.total_spent:,.0f}")
+    c4.metric("Unspent capital ($)", f"{result.unspent_capital:,.0f}")
+
+    table = pd.DataFrame(results_to_rows(result))
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.bar_chart(table.set_index("Department")[["Units to buy"]])
+    st.download_button(
+        "Download results (CSV)",
+        data=table.to_csv(index=False),
+        file_name="optimal_expansion_plan.csv",
+        mime="text/csv",
+    )
