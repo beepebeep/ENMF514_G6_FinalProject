@@ -1,0 +1,4 @@
+Department,Base flow (units/day),Expansion unit,Cost per unit ($),Flow increase per unit (units/day)
+Cutting,120,new machine,50000.0,20
+Assembly,100,new workstation,30000.0,15
+Painting,140,new booth,40000.0,25

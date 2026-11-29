@@ -48,6 +48,7 @@ class OptimizationResult:
     total_spent: float = 0.0
     unspent_capital: float = 0.0
     departments: list = field(default_factory=list)  # list[DepartmentResult]
+    notes: list = field(default_factory=list)        # warnings the user should see
 
 
 def _is_whole(value):
@@ -129,32 +130,77 @@ def optimize_expansion(capital, departments):
     # Pass 2: same throughput, minimum spend.
     prob2, x2, _ = build(fix_z=z_star)
     prob2.solve(pulp.PULP_CBC_CMD(msg=False))
-    if pulp.LpStatus[prob2.status] == "Optimal":
+    notes = []
+    status2 = pulp.LpStatus[prob2.status]
+    if status2 == "Optimal":
         x = x2
+    else:
+        notes.append(
+            "The second solve (minimize spend at the optimal throughput) ended with "
+            f"status '{status2}'. The plan shown reaches the optimal throughput but may "
+            "spend more than necessary."
+        )
 
     units = [int(round(pulp.value(v))) for v in x]
+    result = _build_result(status, capital, departments, units)
+    result.notes = notes
+    return result
+
+
+def _build_result(status, capital, departments, units):
+    """Assemble an OptimizationResult from a purchase plan (units per department)."""
+    new_flows = [d.base_flow + d.gain_per_unit * u for d, u in zip(departments, units)]
+    throughput = min(new_flows)
     results = []
     total_spent = 0.0
-    for d, u in zip(departments, units):
-        new_flow = d.base_flow + d.gain_per_unit * u
+    for d, u, new_flow in zip(departments, units, new_flows):
         spend = d.cost_per_unit * u
         total_spent += spend
         results.append(DepartmentResult(
             name=d.name, unit_label=d.unit_label, units_bought=u, spend=spend,
             base_flow=d.base_flow, new_flow=new_flow,
-            is_bottleneck=(new_flow == min(
-                dd.base_flow + dd.gain_per_unit * uu
-                for dd, uu in zip(departments, units))),
+            is_bottleneck=(new_flow == throughput),
         ))
-
     return OptimizationResult(
         status=status,
-        throughput_before=before,
-        throughput_after=min(r.new_flow for r in results),
+        throughput_before=min(d.base_flow for d in departments),
+        throughput_after=throughput,
         total_spent=total_spent,
         unspent_capital=capital - total_spent,
         departments=results,
     )
+
+
+def baseline_equal_split(capital, departments):
+    """Feasible baseline: split capital equally across departments.
+
+    Each department gets capital / n and buys as many whole units as that share
+    affords. This mimics a simple "fair share" budgeting rule that ignores which
+    department is the bottleneck. It is always feasible (spend <= capital).
+    Raises ValueError on invalid inputs.
+    """
+    errors = validate_inputs(capital, departments)
+    if errors:
+        raise ValueError("\n".join(errors))
+    share = capital / len(departments)
+    # small epsilon guards against float error such as 0.3 / 0.1 = 2.999...
+    units = [int(math.floor(share / d.cost_per_unit + 1e-9)) for d in departments]
+    return _build_result("Baseline (equal split)", capital, departments, units)
+
+
+def solver_info():
+    """Versions of Python, PuLP and the CBC solver, for reproducibility."""
+    import platform
+    try:
+        cbc = pulp.PULP_CBC_CMD(msg=False)
+        cbc_path = cbc.path
+    except Exception:  # solver binary not found
+        cbc_path = "not found"
+    return {
+        "Python": platform.python_version(),
+        "PuLP": pulp.__version__,
+        "Solver": f"CBC (bundled with PuLP) at {cbc_path}",
+    }
 
 
 def results_to_rows(result):
@@ -170,7 +216,7 @@ def results_to_rows(result):
     } for r in result.departments]
 
 
-# ===== TEMPORARY TESTING CODE: remove before Streamlit =====
+# ===== Terminal interface (standalone testing; the Streamlit app does not use this) =====
 def _ask(prompt, cast, check=None, err="Invalid value, try again."):
     while True:
         raw = input(prompt).strip()
@@ -183,7 +229,7 @@ def _ask(prompt, cast, check=None, err="Invalid value, try again."):
         print(err)
 
 
-def collect_inputs_for_testing():
+def collect_inputs_from_terminal():
     capital = _ask("Total investment capital ($): ", float,
                    lambda v: math.isfinite(v) and v >= 0, "Enter a number >= 0.")
     n = _ask("Number of departments: ", int, lambda v: v >= 1,
@@ -211,11 +257,13 @@ def collect_inputs_for_testing():
 
 
 def main():
-    capital, departments = collect_inputs_for_testing()
+    capital, departments = collect_inputs_from_terminal()
     result = optimize_expansion(capital, departments)
     print(f"\nSolver status: {result.status}")
     if result.status != "Optimal":
         return
+    for note in result.notes:
+        print(f"WARNING: {note}")
     print(f"Plant throughput: {result.throughput_before:g} -> "
           f"{result.throughput_after:g} units/day")
     print(f"Spent ${result.total_spent:,.2f}; unspent ${result.unspent_capital:,.2f}\n")
@@ -228,4 +276,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-# ===== END TEMPORARY TESTING CODE =====
+# ===== END terminal interface =====

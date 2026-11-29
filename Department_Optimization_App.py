@@ -11,8 +11,10 @@ import streamlit as st
 
 from Department_Optimization_Core import (
     Department,
+    baseline_equal_split,
     optimize_expansion,
     results_to_rows,
+    solver_info,
 )
 
 DEFAULT_CAPITAL = 1_000_000.0
@@ -125,7 +127,10 @@ with st.form("expansion_parameters"):
 # ---- Solve and display ----
 if submitted:
     try:
-        result = optimize_expansion(capital, frame_to_departments(edited))
+        departments = frame_to_departments(edited)
+        with st.spinner("Solving... (running CBC)"):
+            result = optimize_expansion(capital, departments)
+            baseline = baseline_equal_split(capital, departments)
     except ValueError as exc:
         st.error(str(exc))
         st.stop()
@@ -138,6 +143,8 @@ if submitted:
         st.stop()
 
     st.success("Solver status: Optimal")
+    for note in result.notes:
+        st.warning(note)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Throughput before (units/day)", f"{result.throughput_before:,.0f}")
     c2.metric("Throughput after (units/day)", f"{result.throughput_after:,.0f}")
@@ -147,9 +154,33 @@ if submitted:
     table = pd.DataFrame(results_to_rows(result))
     st.dataframe(table, hide_index=True, width="stretch")
     st.bar_chart(table.set_index("Department")[["Units to buy"]])
+
+    st.subheader("Comparison with equal-split baseline")
+    st.caption(
+        "Baseline: the capital is divided equally among departments and each buys "
+        "as many whole units as its share affords, ignoring the bottleneck."
+    )
+    gain_units = result.throughput_after - baseline.throughput_after
+    gain_pct = (gain_units / baseline.throughput_after * 100
+                if baseline.throughput_after > 0 else math.nan)
+    b1, b2, b3 = st.columns(3)
+    b1.metric("Baseline throughput (units/day)", f"{baseline.throughput_after:,.0f}")
+    b2.metric("Optimized throughput (units/day)", f"{result.throughput_after:,.0f}",
+              delta=f"{gain_units:+,.0f} units/day"
+              + ("" if math.isnan(gain_pct) else f" ({gain_pct:+.1f}%)"))
+    b3.metric("Baseline capital spent ($)", f"{baseline.total_spent:,.0f}")
+    if gain_units == 0:
+        st.info("No improvement: the baseline already reaches the optimal throughput.")
+    st.dataframe(pd.DataFrame(results_to_rows(baseline)), hide_index=True, width="stretch")
     st.download_button(
         "Download results (CSV)",
         data=table.to_csv(index=False),
         file_name="optimal_expansion_plan.csv",
         mime="text/csv",
     )
+
+# ---- Reproducibility info ----
+with st.expander("Software versions and solver settings"):
+    st.json(solver_info())
+    st.write("Model: integer linear program, CBC branch-and-cut, default settings, "
+             "no time limit. Two solves: maximize throughput, then minimize spend at that throughput.")

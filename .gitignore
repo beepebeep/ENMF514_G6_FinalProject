@@ -20,3 +20,7 @@ Thumbs.db
 
 # Excel lock/temp files
 ~$*.xlsx
+
+# Course handouts (not part of the submission)
+ENMF514_Term_Project_Manufacturing_Optimization.pdf
+Term_Project_Handout_Tutorial.pdf
